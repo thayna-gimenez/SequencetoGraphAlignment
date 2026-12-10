@@ -1,63 +1,115 @@
-"""
-Isola ferramentas de desenho de grafos (usando matplotlib/networkx), 
-parser do formato .gfa e funções auxiliares de depuração e formatação de alinhamento.
-"""
-
 import numpy as np
-import networkx as nx
-import matplotlib.pyplot as plt
-from models import Vertex, INT_TO_CHAR, GAP_INT
 
-def parse_gfa(path: str):
-    labels = {}
-    edges = []
-    with open(path) as f:
+# Mapeamentos globais de caracteres e inteiros para o alfabeto DNA + Dummy
+CHAR_TO_INT = {'-': 0, 'A': 1, 'C': 2, 'G': 3, 'T': 4, 'DUMMY': 5}
+INT_TO_CHAR = {0: '-', 1: 'A', 2: 'C', 3: 'G', 4: 'T', 5: 'δ'}
+GAP_INT = 0
+
+def read_fasta(filepath: str) -> str:
+    """
+    Lê um arquivo FASTA de referência ou query e retorna a sequência completa concatenada.
+    """
+    sequence = []
+    with open(filepath, 'r') as f:
         for line in f:
-            parts = line.rstrip("\\n").split("\\t")
-            if not parts or parts[0] == "":
+            line = line.strip()
+            if not line or line.startswith('>'):
                 continue
-            if parts[0] == "S":
-                seg_id, seq = parts[1], parts[2]
-                assert len(seq) == 1, f"esperava rótulo de 1 caractere, veio {seq!r}"
-                labels[seg_id] = seq
-            elif parts[0] == "L":
-                src, src_o, dst, dst_o, overlap = parts[1], parts[2], parts[3], parts[4], parts[5]
-                assert src_o == "+" and dst_o == "+", "orientação inesperada"
-                assert overlap == "0M", "overlap inesperado"
-                edges.append((src, dst))
+            sequence.append(line.upper())
+    return "".join(sequence)
 
-    id_map = {gfa_id: i for i, gfa_id in enumerate(labels.keys())}
-    G = [Vertex(lb=labels[gfa_id], adj=np.array([], dtype=int)) for gfa_id in labels.keys()]
-    for src, dst in edges:
-        G[id_map[src]].adj = np.append(G[id_map[src]].adj, id_map[dst])
-    return G, id_map
+def parse_gfa_to_flat(filepath: str) -> np.ndarray:
+    """
+    Lê um arquivo GFA simplificado (contendo linhas S e L) e o converte
+    diretamente em um vetor plano do NumPy estruturado de 5 posições por vértice.
+    """
+    vertices = {}  # {node_id: label_char}
+    edges = []     # list of (u_id, v_id)
 
-def validate_alignment(query, G, alignment, cost_fn, expected_dist):
-    reconstructed_query = "".join(INT_TO_CHAR[int(q)] for q, g, v in alignment if q != GAP_INT)
-    if reconstructed_query != query:
-        return False, f"query reconstruída {reconstructed_query!r} != {query!r}"
+    with open(filepath, 'r') as f:
+        for line in f:
+            parts = line.strip().split('\t')
+            if not parts:
+                continue
+            if parts[0] == 'S':
+                node_id = int(parts[1])
+                seq = parts[2].upper()
+                # Se o segmento do GFA tiver mais de um caractere, desmembramos em nós simples
+                vertices[node_id] = seq
+            elif parts[0] == 'L':
+                u = int(parts[1])
+                v = int(parts[3])
+                edges.append((u, v))
 
-    c = sum(cost_fn(q, g) for q, g, _ in alignment)
-    if abs(c - expected_dist) > 1e-9:
-        return False, f"custo do alinhamento {c} != distância esperada {expected_dist}"
+    # Como o GFA original pode conter nós com sequências de tamanho > 1,
+    # fazemos a expansão topológica para garantir que cada vértice tenha exatamente 1 caractere.
+    expanded_nodes = [] # Lista de (label_int, list_of_neighbors)
+    # Mapeamento para rastrear ID original do GFA + offset para ID único do vetor plano
+    gfa_to_flat_map = {} 
+    current_flat_id = 0
 
-    real_vids = [int(v) for q, g, v in alignment if v != -1]
-    for a, b in zip(real_vids, real_vids[1:]):
-        if a == b:
-            continue
-        if b not in G[a].adj:
-            return False, f"transição inválida: {a} -> {b} não é aresta"
-    for q, g, v in alignment:
-        if v != -1 and g != GAP_INT and g != G[int(v)].lb:
-            return False, f"rótulo incompatível: ({q},{g},{v})"
-    return True, "ok"
+    # 1. Aloca os IDs planos correspondentes a cada caractere dos nós do GFA
+    for node_id, seq in sorted(vertices.items()):
+        gfa_to_flat_map[node_id] = []
+        for i, char in enumerate(seq):
+            lbl_int = CHAR_TO_INT.get(char, 1)
+            gfa_to_flat_map[node_id].append(current_flat_id)
+            expanded_nodes.append([lbl_int, []])
+            current_flat_id += 1
 
-def print_alignment_wrapped(alignment, width=100):
-    top = "".join(INT_TO_CHAR[int(a[0])] for a in alignment)
-    bot = "".join(INT_TO_CHAR[int(a[1])] if a[2] != -1 else "-" for a in alignment)
-    mid = "".join("|" if top[i] == bot[i] else " " for i in range(len(top)))
-    for i in range(0, len(top), width):
-        print("query: " + top[i:i + width])
-        print("       " + mid[i:i + width])
-        print("path : " + bot[i:i + width])
-        print()
+    # 2. Conecta internamente as cadeias criadas a partir de nós longos
+    for node_id, seq in vertices.items():
+        flat_ids = gfa_to_flat_map[node_id]
+        for idx in range(len(flat_ids) - 1):
+            u_flat = flat_ids[idx]
+            v_flat = flat_ids[idx + 1]
+            expanded_nodes[u_flat][1].append(v_flat)
+
+    # 3. Conecta as arestas entre nós distintos vindos das linhas 'L' do GFA
+    for u, v in edges:
+        # O último caractere da cadeia de 'u' conecta ao primeiro caractere da cadeia de 'v'
+        u_flat = gfa_to_flat_map[u][-1]
+        v_flat = gfa_to_flat_map[v][0]
+        if v_flat not in expanded_nodes[u_flat][1]:
+            expanded_nodes[u_flat][1].append(v_flat)
+
+    num_real_vertices = len(expanded_nodes)
+    total_vertices = num_real_vertices + 1
+    dummy_id = num_real_vertices
+
+    # Constrói o array plano final de 5 posições por vértice
+    flat_graph = np.full(total_vertices * 5, -1, dtype=np.int32)
+    offset_map = {1: 1, 2: 2, 3: 3, 4: 4}
+
+    for u in range(num_real_vertices):
+        lbl, neighbors = expanded_nodes[u]
+        u_start = 5 * u
+        flat_graph[u_start] = lbl
+
+        for w in neighbors:
+            lbl_w = expanded_nodes[w][0]
+            if lbl_w in offset_map:
+                offset = offset_map[lbl_w]
+                flat_graph[u_start + offset] = w
+
+    # Configura o nó Dummy no final
+    dummy_start = 5 * dummy_id
+    flat_graph[dummy_start] = 5  # Rótulo do Dummy
+
+    # Dummy aponta para todos os vértices reais de entrada (aqueles com in-degree 0 ou os primeiros de cada cadeia)
+    in_degrees = np.zeros(num_real_vertices, dtype=np.int32)
+    for u in range(num_real_vertices):
+        for offset in [1, 2, 3, 4]:
+            target = flat_graph[5 * u + offset]
+            if target != -1:
+                in_degrees[target] += 1
+
+    for u in range(num_real_vertices):
+        if in_degrees[u] == 0:
+            lbl_u = expanded_nodes[u][0]
+            if lbl_u in offset_map:
+                offset = offset_map[lbl_u]
+                if flat_graph[dummy_start + offset] == -1:
+                    flat_graph[dummy_start + offset] = u
+
+    return flat_graph
