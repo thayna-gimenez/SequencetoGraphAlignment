@@ -1,0 +1,9 @@
+S	v1	A
+S	v2	C
+S	v3	G
+S	v4	T
+L	v1	+	v2	+	0M
+L	v1	+	v3	+	0M
+L	v2	+	v3	+	0M
+L	v3	+	v4	+	0M
+L	v4	+	v3	+	0M
