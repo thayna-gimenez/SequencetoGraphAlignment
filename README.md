@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 # Alinhamento de sequências em grafos com economia de espaço
 
 Dada uma sequência `s` (tamanho m) e um grafo de sequências G = (V, E), calcula a
@@ -67,13 +66,3 @@ Só a sequência é editada: `-` na linha do grafo indica um caractere removido 
 - GFA apenas com ligações sem sobreposição (`0M` ou `*`).
 - Caracteres são comparados literalmente: `N` só casa com `N`.
 - O pico de memória não inclui o grafo e a sequência de entrada.
-
-## Dados
-
-`MT-human.fa`, `MT-chimp.fa`, `MT-orangA.fa` e `MT.gfa` são genomas mitocondriais
-distribuídos com o minigraph (https://github.com/lh3/minigraph, licença MIT em
-`data/LICENSE-minigraph.txt`). `human_reference.fasta` (bases 1 a 1000) e
-`chimp_fragment.fasta` (bases 301 a 420) são recortes deles.
-=======
-
->>>>>>> f0e0d0016757b17a60cc9c0506d881e8387681a9
