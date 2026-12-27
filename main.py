@@ -1,69 +1,117 @@
-import os
-import numpy as np
+"""
+Alinha sequências (FASTA) em um grafo (GFA ou De Bruijn de um FASTA).
 
-# Importações modulares locais
-from utils import read_fasta, parse_gfa_to_flat, INT_TO_CHAR
-from graph_builder import build_de_bruijn_graph, build_flat_sequence_graph
-from alignment import align_hirschberg, edit_distance_cost
-from visualizer import draw_flat_sequence_graph
+  python3 main.py data/sample_ref.fasta data/sample_query.fasta -k 3
+  python3 main.py grafo.gfa consultas.fasta --compare
+  python3 main.py grafo.gfa consultas.fasta --source 0 --target 5
+"""
 
-def run_pipeline(ref_path: str, query_path: str, is_gfa: bool = False, k: int = 3):
-    """
-    Executa o pipeline completo de forma automatizada recebendo caminhos de arquivos de referência e query.
-    """
-    print("=== Iniciando Pipeline de Alinhamento Sequência-Grafo ===")
-    
-    # 1. Carrega ou Constrói o Grafo de Sequências
-    if is_gfa:
-        print(f"Carregando Grafo de Sequências direto do arquivo GFA: '{ref_path}'")
-        g_flat = parse_gfa_to_flat(ref_path)
-    else:
-        print(f"Lendo referência FASTA: '{ref_path}'")
-        ref_seq = read_fasta(ref_path)
-        print(f"Construindo Grafo de de Bruijn com k={k}...")
-        db = build_de_bruijn_graph(ref_seq, k)
-        print("Convertendo para Grafo de Sequências Plano...")
-        g_flat = build_flat_sequence_graph(db)
+import argparse
 
-    # 2. Carrega a query a partir do arquivo FASTA
-    print(f"Lendo arquivo de Query FASTA: '{query_path}'")
-    query = read_fasta(query_path)
+from alignment import DUMMY, GAP, align_full, align_hirschberg, get_walk
+from file_io import read_fasta, read_gfa
+from graph import build_de_bruijn_graph
+from metrics import measure
 
-    print(f"Estrutura Plana do Grafo gerada com {len(g_flat)//5} vértices.")
-    print(f"Tamanho da Query a ser alinhada: {len(query)} bases.")
 
-    # 3. Executa o Alinhamento Otimizado Hirschberg de Espaço Linear
-    print("Alinhando via Hirschberg Adaptado (Espaço O(|V|))...")
-    dist, alignment = align_hirschberg(query, g_flat, edit_distance_cost, base_case_len=1)
+def load_graph(path, k):
+    if path.lower().endswith(".gfa"):
+        return read_gfa(path)
+    return build_de_bruijn_graph([seq for _, seq in read_fasta(path)], k)
 
-    print(f"\nDistância de edição ótima encontrada: {dist}\n")
-    
-    # Exibe a representação visual amigável do alinhamento ótimo
-    q_aligned = ""
-    path_aligned = ""
-    match_bar = ""
-    
-    for q_int, g_int, node_id in alignment:
-        q_char = INT_TO_CHAR[q_int]
-        g_char = INT_TO_CHAR[g_int]
-        
-        q_aligned += q_char
-        path_aligned += g_char
-        match_bar += "|" if q_char == g_char else " "
 
-    print("Alinhamento ótimo resultante:")
-    print(f"Query: {q_aligned}")
-    print(f"       {match_bar}")
-    print(f"Grafo: {path_aligned}")
+def vertex_name(graph, v):
+    return "dummy" if v == DUMMY else f"Vértice {v} ({graph.labels[v]})"
 
-    # 4. Desenha a topologia plano do Grafo
-    draw_flat_sequence_graph(g_flat, title="Estrutura do Grafo de Sequências Utilizado", layout="spring")
 
-if __name__ == '__main__':
-    # Arquivos de exemplo criados localmente apenas para teste rápido
-    with open("sample_ref.fasta", "w") as f:
-        f.write(">ref\nATATAT\n")
-    with open("sample_query.fasta", "w") as f:
-        f.write(">query\nACT\n")
+def print_vertices(graph):
+    """Lista os números dos vértices, para escolher --source e --target."""
+    for v, label in enumerate(graph.labels):
+        print(f"{v}: {label} -> {graph.succ[v]}")
+    print()
 
-    run_pipeline("sample_ref.fasta", "sample_query.fasta", is_gfa=False, k=3)
+
+def print_alignment(text, width=70):
+    """Mostra as três linhas do alinhamento em blocos de `width` colunas."""
+    sequence, operations, walk = text.split("\n")
+    for i in range(0, max(len(sequence), 1), width):
+        print("Seq:  ", sequence[i:i + width])
+        print("      ", operations[i:i + width])
+        print("Grafo:", walk[i:i + width])
+        print()
+
+
+def print_result(graph, source, distance, columns, text):
+    """Alinhamento, distância, extremos e passeio."""
+    if distance == float("inf"):
+        print("Distância de edição ótima: infinita")
+        print("Não existe passeio entre o source e o target escolhidos.\n")
+        return
+    print_alignment(text)
+    print(f"Distância de edição ótima: {distance}")
+    spelled = "".join(b for _, b, _ in columns if b != GAP)
+    print(f"Alinhamento ótimo: {spelled}\n")
+
+    walk = get_walk(columns, source)
+    if walk:  # só é vazio quando a sequência é vazia
+        print(f"Source: {vertex_name(graph, walk[0])}")
+        print(f"Target: {vertex_name(graph, walk[-1])}\n")
+    print("Passeio:", " -> ".join("dummy" if v == DUMMY else str(v) for v in walk))
+    removed = sum(v == DUMMY for _, _, v in columns)
+    print(f"Caracteres removidos no dummy: {removed}\n")
+
+
+def print_comparison(inputs):
+    """Mede tempo e espaço dos dois algoritmos."""
+    for name, algorithm in (("economia de espaço (gimenez):", align_hirschberg),
+                            ("todas as camadas (jain):", align_full)):
+        (distance, *_), seconds, peak = measure(algorithm, *inputs)
+        print(f"{name:<29} distância {distance} | tempo {seconds:.4f} s | "
+              f"pico de {peak / 1024:.1f} KiB")
+    print()
+
+
+def vertex(text):
+    """Converte o valor de --source/--target: um número ou a palavra 'dummy'."""
+    return DUMMY if text.lower() == "dummy" else int(text)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Alinhamento de sequências em grafos")
+    parser.add_argument("graph", help="arquivo .gfa, ou FASTA para gerar o De Bruijn")
+    parser.add_argument("query", help="FASTA com uma ou mais sequências")
+    parser.add_argument("-k", type=int, default=3, help="tamanho do k-mer (padrão: 3)")
+    parser.add_argument("--compare", action="store_true",
+                        help="mede tempo e espaço das duas versões")
+    parser.add_argument("--draw", metavar="PNG", help="salva um desenho do grafo")
+    parser.add_argument("--source", type=vertex,
+                        help="vértice inicial do passeio (número ou dummy)")
+    parser.add_argument("--target", type=vertex,
+                        help="vértice final do passeio (número ou dummy)")
+    parser.add_argument("--vertices", action="store_true",
+                        help="lista os vértices do grafo e seus sucessores")
+    args = parser.parse_args()
+
+    graph = load_graph(args.graph, args.k)
+    for v in (args.source, args.target):
+        if v not in (None, DUMMY) and not 0 <= v < len(graph):
+            parser.error(f"vértice {v} não existe (use de 0 a {len(graph) - 1})")
+    records = read_fasta(args.query)
+    for name, query in records:
+        if len(records) > 1:
+            print(f"=== {name} ===")
+        print(f"Sequência({len(query)} bases): {query}")
+        print(f"Grafo: {len(graph)} vértices, {graph.num_edges()} arcos\n")
+        if args.vertices:
+            print_vertices(graph)
+        inputs = (query, graph, args.source, args.target)
+        print_result(graph, args.source, *align_hirschberg(*inputs))
+        if args.compare:
+            print_comparison(inputs)
+    if args.draw:
+        from visualizer import draw_graph
+        draw_graph(graph, args.draw)
+
+
+if __name__ == "__main__":
+    main()

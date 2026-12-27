@@ -1,291 +1,266 @@
-import numpy as np
-import heapq
+"""
+Alinhamento ótimo de uma sequência s (tamanho m) em um grafo de sequências,
+com distância de edição e edições apenas na sequência.
 
-CHAR_TO_INT = {'-': 0, 'A': 1, 'C': 2, 'G': 3, 'T': 4, 'DUMMY': 5}
-INT_TO_CHAR = {0: '-', 1: 'A', 2: 'C', 3: 'G', 4: 'T', 5: 'δ'}
-GAP_INT = 0
+  align_full       : guarda todas as camadas.  Tempo O(m(V+E)),       espaço O(mV)
+  align_hirschberg : divisão e conquista.      Tempo O(m(V+E) log m), espaço O(V+E+m)
 
-def edit_distance_cost(x: int, y: int) -> int:
-    return 0 if x == y else 1
+As duas devolvem (distância, colunas, texto).
 
-def propagate_insertion(dist: dict, g_flat: np.ndarray, cost_fn, use_source_label: bool) -> dict:
+`texto` é o alinhamento em uma string de três linhas (ver format_alignment).
+`colunas` traz também os vértices: (char de s, char do grafo, vértice).
+  ('A', 'A', v) casamento      ('A', 'C', v) substituição
+  ('-', 'C', v) inserção       ('A', '-', v) remoção, parado em v
+Só s é editada: '-' na parte do grafo indica que um caractere de s foi removido.
+Se v == DUMMY, a remoção ocorreu no vértice dummy, antes de entrar no grafo.
+
+Uma "camada" i é um vetor D em que D[v] é o menor custo de alinhar i caracteres
+de s com um passeio que termina em v (algoritmo de Jain et al., 2020).
+"""
+
+from array import array
+from collections import deque
+from heapq import merge
+
+from graph import SequenceGraph
+
+GAP = "-"
+DUMMY = -1  # número do vértice dummy (delta) para quem usa o módulo
+UNREACHABLE = 1 << 30  # "infinito" que cabe em um inteiro de 32 bits
+
+
+# ---------------------------------------------------------------- interface
+
+def align_hirschberg(s, graph, source=None, target=None):
+    """Alinhamento ótimo com economia de espaço (GSMPst do artigo)."""
+    return _run(_solve, s, graph, source, target)
+
+
+def align_full(s, graph, source=None, target=None):
+    """Alinhamento ótimo guardando todas as camadas (usado como referência)."""
+    return _run(_solve_full, s, graph, source, target)
+
+
+def _run(solver, s, graph, source, target):
     """
-    Relaxamento de caminhos de inserção dentro de uma mesma camada (Dijkstra interno).
-    """
-    dist = dict(dist)
-    INF = float("inf")
-    total_vertices = len(g_flat) // 5
-    dummy_id = total_vertices - 1
-    pq = [(d, v) for v, d in dist.items() if v != dummy_id]
-    heapq.heapify(pq) 
-    visited = set()
-    offset_map = {1: 1, 2: 2, 3: 3, 4: 4}
+    Prepara os extremos e chama o algoritmo.
+    source/target fixam o primeiro/último vértice do passeio; None significa
+    "qualquer". O passeio pode repetir vértices e arcos (não é um caminho simples).
 
-    while pq:
-        d, v = heapq.heappop(pq)
-        if v in visited:
+    Os dois também podem ser DUMMY. O dummy tem arcos para todos os vértices e não
+    recebe nenhum. Por isso, começar nele equivale a ter o início livre, e terminar
+    nele significa nunca entrar no grafo, removendo s inteira.
+    """
+    for v in (source, target):
+        if v not in (None, DUMMY) and not 0 <= v < len(graph):
+            raise ValueError(f"vértice {v} não existe (use de 0 a {len(graph) - 1})")
+    free_start = source in (None, DUMMY)
+    if target == DUMMY and not free_start:
+        return float("inf"), [], ""  # nenhum arco volta para o dummy
+
+    graph, delta = _add_delta(graph, None if free_start else source)
+    if target == DUMMY:
+        ends = [delta]
+    elif target is not None:
+        ends = [target]
+    elif free_start:
+        ends = range(delta + 1)  # o passeio pode ficar só no dummy
+    else:
+        ends = range(delta)
+    distance, columns = solver(graph, s, delta, ends)
+    if distance >= UNREACHABLE:
+        return float("inf"), [], ""
+    return distance, columns, format_alignment(columns)
+
+
+def get_walk(columns, source=None):
+    """
+    Vértices do passeio, em ordem. DUMMY aparece no início se algum caractere foi
+    removido nele, ou se ele foi pedido como `source`.
+    """
+    walk = [v for _, b, v in columns if b != GAP]
+    starts_in_dummy = source == DUMMY or (columns and columns[0][2] == DUMMY)
+    return [DUMMY] + walk if starts_in_dummy else walk
+
+
+def format_alignment(columns):
+    """
+    Alinhamento como string de três linhas: s, operações e passeio no grafo.
+    Operações: '|' casamento, '*' substituição, '+' inserção em s, 'x' remoção de s.
+    """
+    def symbol(a, b):
+        if a == b:
+            return "|"
+        if a == GAP:
+            return "+"
+        return "x" if b == GAP else "*"
+
+    return "\n".join(("".join(a for a, _, _ in columns),
+                      "".join(symbol(a, b) for a, b, _ in columns),
+                      "".join(b for _, b, _ in columns)))
+
+
+def _add_delta(graph, start):
+    """
+    Copia o grafo e acrescenta o vértice fictício delta, com arcos para os
+    possíveis inícios. Todo passeio passa a começar em delta, e remover um
+    prefixo de s é simplesmente continuar parado em delta.
+    """
+    delta = len(graph)
+    starts = list(range(delta)) if start is None else [start]
+    extended = SequenceGraph()
+    extended.labels = graph.labels + [None]
+    extended.succ = graph.succ + [starts]
+    extended.pred = graph.pred + [[]]
+    for v in starts:
+        extended.pred[v] = graph.pred[v] + [delta]  # lista nova: não altera o original
+    return extended, delta
+
+
+# ------------------------------------------------------ cálculo das camadas
+
+def _propagate_insertions(neighbors, dist, queue):
+    """
+    Estágio PropagateInsertion (Algoritmo 3 de Jain et al.).
+    `queue` tem pares (distância, vértice) em ordem não decrescente. Como toda
+    inserção custa 1, os pares novos também surgem em ordem, e duas filas comuns
+    substituem o heap. Atualiza `dist` e devolve os vértices ordenados por distância.
+    """
+    new = deque()
+    done = bytearray(len(dist))
+    order = []
+    while queue or new:
+        use_queue = not new or (queue and queue[0][0] <= new[0][0])
+        d, u = queue.popleft() if use_queue else new.popleft()
+        if done[u]:
             continue
-        if d > dist.get(v, INF):
-            continue
-        visited.add(v)
-        v_start = 5 * v
-        lbl_v = g_flat[v_start]
-        for target_char, offset in offset_map.items():
-            w = g_flat[v_start + offset]
-            if w != -1:
-                lbl = lbl_v if use_source_label else target_char
-                nd = d + cost_fn(GAP_INT, lbl)
-                if nd < dist.get(w, INF):
-                    dist[w] = nd
-                    heapq.heappush(pq, (nd, w))
+        done[u] = 1
+        order.append(u)
+        for v in neighbors[u]:
+            if d + 1 < dist[v]:
+                dist[v] = d + 1
+                new.append((d + 1, v))
+    return order
+
+
+def _first_layer(graph, sources, reverse):
+    """Camada 0: nenhum caractere de s foi usado, só há inserções."""
+    neighbors = graph.pred if reverse else graph.succ
+    dist = array("i", [UNREACHABLE]) * len(graph)
+    for v in sources:
+        dist[v] = 0
+    order = _propagate_insertions(neighbors, dist, deque((0, v) for v in sources))
+    return dist, order
+
+
+def _next_layer(graph, dist, order, char, reverse):
+    """
+    Consome `char` e calcula a próxima camada em O(V+E).
+    Estágio InitializeDistance: percorrendo os vértices em ordem de distância,
+    os candidatos de custo d e os de custo d+1 já saem em duas listas ordenadas.
+    """
+    labels = graph.labels
+    neighbors = graph.pred if reverse else graph.succ
+    new = array("i", [UNREACHABLE]) * len(graph)
+    same, plus_one = [], []
+
+    for u in order:
+        d = dist[u]
+        if d + 1 < new[u]:  # remoção de char: continua em u
+            new[u] = d + 1
+            plus_one.append((d + 1, u))
+        for v in neighbors[u]:  # casamento ou substituição
+            # o arco original é u->v, ou v->u no sentido reverso; o caractere
+            # consumido é sempre o do vértice de chegada do arco ORIGINAL
+            label = labels[u] if reverse else labels[v]
+            if label == char:
+                if d < new[v]:
+                    new[v] = d
+                    same.append((d, v))
+            elif d + 1 < new[v]:
+                new[v] = d + 1
+                plus_one.append((d + 1, v))
+
+    queue = deque(merge(same, plus_one, key=lambda pair: pair[0]))
+    return new, _propagate_insertions(neighbors, new, queue)
+
+
+def _last_layer(graph, text, sources, reverse=False):
+    """Consome `text` inteiro mantendo só duas camadas na memória."""
+    dist, order = _first_layer(graph, sources, reverse)
+    for char in (reversed(text) if reverse else text):
+        dist, order = _next_layer(graph, dist, order, char, reverse)
     return dist
 
-def forward_layer(query, g_flat, cost_fn, start_vertices="*", initial_dist=None, use_source_label=False):
+
+# ----------------------------------------------------- divisão e conquista
+
+def _find_cut(graph, left, right, source, ends):
     """
-    Computa a programação dinâmica para uma camada completa usando espaço linear.
+    Vértice por onde passa um alinhamento ótimo entre `left` e `right`.
+      forward[v]  = custo de alinhar left  saindo de source e parando em v
+      backward[v] = custo de alinhar right saindo de v e parando em ends
+    Os vetores são liberados no retorno, ANTES da recursão. É isso que mantém
+    o espaço em O(V+E+m), e não O((V+E) log m).
     """
-    if isinstance(query, str):
-        q_ints = np.array([CHAR_TO_INT.get(c, 1) for c in query], dtype=np.int32)
-    else:
-        q_ints = np.asarray(query, dtype=np.int32)
+    forward = _last_layer(graph, left, [source])
+    backward = _last_layer(graph, right, ends, reverse=True)
+    return min(range(len(graph)), key=lambda v: forward[v] + backward[v])
 
-    m = len(q_ints)
-    total_vertices = len(g_flat) // 5
-    dummy_id = total_vertices - 1
-    starts = set(range(dummy_id)) if start_vertices == "*" else set(start_vertices)
-    INF = float("inf")
 
-    if initial_dist is None:
-        prev_layer = {dummy_id: 0.0}
-        use_dummy = True
-    else:
-        prev_layer = propagate_insertion(initial_dist, g_flat, cost_fn, use_source_label)
-        use_dummy = False
+def _solve(graph, s, source, ends):
+    """Alinha s com um passeio que sai de `source` (já consumido) e para em `ends`."""
+    if len(s) <= 1:
+        return _solve_full(graph, s, source, ends)
+    middle = len(s) // 2
+    left, right = s[:middle], s[middle:]
+    cut = _find_cut(graph, left, right, source, ends)
+    left_distance, left_columns = _solve(graph, left, source, [cut])
+    if left_distance >= UNREACHABLE:
+        return UNREACHABLE, []
+    right_distance, right_columns = _solve(graph, right, cut, ends)
+    return left_distance + right_distance, left_columns + right_columns
 
-    offset_map = {1: 1, 2: 2, 3: 3, 4: 4}
 
-    for i in range(1, m + 1):
-        qchar = q_ints[i - 1]
-        curr_layer = {}
-        for v, d in prev_layer.items():
-            v_start = 5 * v
-            if use_dummy and v == dummy_id:
-                nd = d + cost_fn(qchar, GAP_INT)
-                if nd < curr_layer.get(dummy_id, INF):
-                    curr_layer[dummy_id] = nd
-                for w in starts:
-                    w_start = 5 * w
-                    label_w = g_flat[w_start]
-                    nd = d + cost_fn(qchar, label_w)
-                    if nd < curr_layer.get(w, INF):
-                        curr_layer[w] = nd
-            else: 
-                lbl_v = g_flat[v_start]
-                for target_char, offset in offset_map.items():
-                    w = g_flat[v_start + offset]
-                    if w != -1:
-                        lbl = lbl_v if use_source_label else target_char
-                        nd = d + cost_fn(qchar, lbl)
-                        if nd < curr_layer.get(w, INF):
-                            curr_layer[w] = nd
-                nd = d + cost_fn(qchar, GAP_INT)
-                if nd < curr_layer.get(v, INF):
-                    curr_layer[v] = nd
+# ------------------------------------------- versão com todas as camadas
 
-        prev_layer = propagate_insertion(curr_layer, g_flat, cost_fn, use_source_label)
+def _solve_full(graph, s, source, ends):
+    """Mesmo problema de _solve, com todas as camadas. É também o caso base."""
+    dist, order = _first_layer(graph, [source], reverse=False)
+    layers = [dist]
+    for char in s:
+        dist, order = _next_layer(graph, dist, order, char, reverse=False)
+        layers.append(dist)
+    end = min(ends, key=lambda v: dist[v])
+    if dist[end] >= UNREACHABLE:
+        return UNREACHABLE, []
+    return dist[end], _traceback(graph, s, layers, source, end)
 
-    return prev_layer
 
-def reverse_graph(g_flat: np.ndarray) -> np.ndarray:
-    """
-    Inverte todas as arestas de um grafo flat gerando uma estrutura reversa.
-    """
-    total_vertices = len(g_flat) // 5
-    dummy_id = total_vertices - 1
-    rev_flat = np.full(total_vertices * 5, -1, dtype=np.int32)
+def _traceback(graph, s, layers, source, v):
+    """Refaz o caminho de trás para frente, vendo qual operação explica cada custo."""
+    columns = []
+    i = len(s)
+    while i > 0 or v != source:
+        cost, label = layers[i][v], graph.labels[v]
+        if i > 0:
+            mismatch = int(s[i - 1] != label)
+            u = _find(graph.pred[v], layers[i - 1], cost - mismatch)
+            if u is not None:  # casamento ou substituição
+                columns.append((s[i - 1], label, v))
+                i, v = i - 1, u
+                continue
+            if layers[i - 1][v] + 1 == cost:  # remoção
+                columns.append((s[i - 1], GAP, DUMMY if label is None else v))
+                i -= 1
+                continue
+        u = _find(graph.pred[v], layers[i], cost - 1)  # inserção
+        columns.append((GAP, label, v))
+        v = u
+    columns.reverse()
+    return columns
 
-    for u in range(total_vertices):
-        rev_flat[5 * u] = g_flat[5 * u]
 
-    offset_map = {1: 1, 2: 2, 3: 3, 4: 4}
-    for u in range(dummy_id):
-        u_start = 5 * u
-        for target_char, offset in offset_map.items():
-            w = g_flat[u_start + offset]
-            if w != -1:
-                label_u = g_flat[5 * u]
-                offset_u = offset_map[label_u]
-                rev_flat[5 * w + offset_u] = u
-    return rev_flat
-
-def align_naive(query, g_flat, cost_fn, start_vertices="*", end_vertices="*", initial_dist=None):
-    """
-    Algoritmo de Dijkstra ingênuo sobre o grafo expandido para recuperar o traceback ótimo.
-    """
-    if isinstance(query, str):
-        q_ints = np.array([CHAR_TO_INT.get(c, 1) for c in query], dtype=np.int32)
-    else: 
-        q_ints = np.asarray(query, dtype=np.int32)
-
-    m = len(q_ints)
-    total_vertices = len(g_flat) // 5
-    dummy_id = total_vertices - 1
-    starts = set(range(dummy_id)) if start_vertices == "*" else set(start_vertices)
-    ends = set(range(dummy_id)) if end_vertices == "*" else set(end_vertices)
-    INF = float("inf")
-
-    dist = {}
-    prev = {}
-    pq = []
-
-    if initial_dist is None:
-        dist[(0, dummy_id)] = 0.0
-        prev[(0, dummy_id)] = None
-        heapq.heappush(pq, (0.0, (0, dummy_id)))
-        use_dummy = True
-    else:
-        use_dummy = False
-        for v, d in initial_dist.items():
-            dist[(0, v)] = d
-            prev[(0, v)] = None
-            heapq.heappush(pq, (d, (0, v)))
-
-    offset_map = {1: 1, 2: 2, 3: 3, 4: 4}
-
-    while pq:
-        d, (i, v) = heapq.heappop(pq)
-        if d > dist.get((i, v), INF):
-            continue
-
-        v_start = 5 * v
-        if use_dummy and v == dummy_id:
-            if i < m:
-                qchar = q_ints[i]
-                nd = d + cost_fn(qchar, GAP_INT)
-                nstate = (i + 1, dummy_id)
-                if nd < dist.get(nstate, INF):
-                    dist[nstate] = nd
-                    prev[nstate] = ((i, v), qchar, GAP_INT)
-                    heapq.heappush(pq, (nd, nstate))
-                for w in starts:
-                    w_start = 5 * w
-                    label_w = g_flat[w_start]
-                    nd = d + cost_fn(qchar, label_w)
-                    nstate = (i + 1, w)
-                    if nd < dist.get(nstate, INF):
-                        dist[nstate] = nd
-                        prev[nstate] = ((i, v), qchar, label_w)
-                        heapq.heappush(pq, (nd, nstate))
-            continue
-
-        if i < m:
-            qchar = q_ints[i]
-            for target_char, offset in offset_map.items():
-                w = g_flat[v_start + offset]
-                if w != -1:
-                    nd = d + cost_fn(qchar, target_char)
-                    nstate = (i + 1, w)
-                    if nd < dist.get(nstate, INF):
-                        dist[nstate] = nd
-                        prev[nstate] = ((i, v), qchar, target_char)
-                        heapq.heappush(pq, (nd, nstate))
-
-            nd = d + cost_fn(qchar, GAP_INT)
-            nstate = (i + 1, v)
-            if nd < dist.get(nstate, INF):
-                dist[nstate] = nd
-                prev[nstate] = ((i, v), qchar, GAP_INT)
-                heapq.heappush(pq, (nd, nstate))
-
-        for target_char, offset in offset_map.items():
-            w = g_flat[v_start + offset]
-            if w != -1:
-                nd = d + cost_fn(GAP_INT, target_char)
-                nstate = (i, w)
-                if nd < dist.get(nstate, INF):
-                    dist[nstate] = nd
-                    prev[nstate] = ((i, v), GAP_INT, target_char)
-                    heapq.heappush(pq, (nd, nstate))
-
-    best_state, best_dist = None, INF
-    for v in ends:
-        state = (m, v)
-        if dist.get(state, INF) < best_dist:
-            best_dist, best_state = dist[state], state
-
-    if best_state is None:
-        return INF, np.empty((0, 3), dtype=np.int32)
-
-    alignment = []
-    state = best_state
-    while prev.get(state) is not None:
-        p, qchar, gchar = prev[state]
-        node_id = -1 if (use_dummy and state[1] == dummy_id) else state[1]
-        alignment.append((qchar, gchar, node_id))
-        state = p
-    alignment.reverse()
-    return best_dist, np.array(alignment, dtype=np.int32)
-
-def align_hirschberg(query, g_flat, cost_fn, start_vertices="*", end_vertices="*", initial_dist=None, base_case_len=1):
-    """
-    Hirschberg adaptado de espaço linear O(|V|) que recupera o traceback completo.
-    """
-    if isinstance(query, str):
-        q_ints = np.array([CHAR_TO_INT.get(c, 1) for c in query], dtype=np.int32)
-    else:
-        q_ints = np.asarray(query, dtype=np.int32)
-
-    m = len(q_ints)
-    if m <= base_case_len:
-        return align_naive(q_ints, g_flat, cost_fn, start_vertices=start_vertices, end_vertices=end_vertices, initial_dist=initial_dist)
-
-    total_vertices = len(g_flat) // 5
-    dummy_id = total_vertices - 1
-    mid = m // 2
-    left_q, right_q = q_ints[:mid], q_ints[mid:]
-
-    M = forward_layer(left_q, g_flat, cost_fn, start_vertices=start_vertices, initial_dist=initial_dist, use_source_label=False)
-
-    Grev = reverse_graph(g_flat)
-    ends = set(range(dummy_id)) if end_vertices == "*" else set(end_vertices)
-    MR = forward_layer(right_q[::-1], Grev, cost_fn, initial_dist={u: 0.0 for u in ends}, use_source_label=True)
-
-    INF = float("inf")
-    best_v, best_cost = None, INF
-    for v in range(dummy_id):
-        c = M.get(v, INF) + MR.get(v, INF)
-        if c < best_cost:
-            best_cost, best_v = c, v
-
-    dummy_cost = M.get(dummy_id, INF)
-    if dummy_cost < INF:
-        right_fresh_layer = forward_layer(right_q, g_flat, cost_fn, start_vertices=start_vertices, initial_dist=None, use_source_label=False)
-        right_fresh_cost = min(right_fresh_layer.get(v, INF) for v in ends) if ends else INF
-        not_landed_cost = dummy_cost + right_fresh_cost
-    else:
-        not_landed_cost = INF
-
-    if not_landed_cost < best_cost:
-        left_align = np.empty((len(left_q), 3), dtype=np.int32)
-        for idx, val in enumerate(left_q):
-            left_align[idx] = [val, GAP_INT, -1]
-
-        right_dist, right_align = align_hirschberg(
-            right_q, g_flat, cost_fn, start_vertices=start_vertices, end_vertices=end_vertices,
-            initial_dist=None, base_case_len=base_case_len
-        )
-        return dummy_cost + right_dist, np.concatenate([left_align, right_align], axis=0)
-
-    if best_v is None:
-        return INF, np.empty((0, 3), dtype=np.int32)
-
-    left_dist, left_align = align_hirschberg(
-         left_q, g_flat, cost_fn, start_vertices=start_vertices, end_vertices={best_v},
-         initial_dist=initial_dist, base_case_len=base_case_len
-    )
-    right_dist, right_align = align_hirschberg(
-         right_q, g_flat, cost_fn, start_vertices={best_v}, end_vertices=end_vertices,
-         initial_dist={best_v: 0.0}, base_case_len=base_case_len
-    )
-
-    return left_dist + right_dist, np.concatenate([left_align, right_align], axis=0)
+def _find(vertices, dist, value):
+    """Primeiro vértice u da lista com dist[u] == value (ou None)."""
+    return next((u for u in vertices if dist[u] == value), None)
